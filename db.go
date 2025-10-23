@@ -109,7 +109,9 @@ const (
 const (
 	LEAF_NODE_NUM_CELLS_SIZE   = unsafe.Sizeof(uint32(0))
 	LEAF_NODE_NUM_CELLS_OFFSET = COMMON_NODE_HEADER_SIZE
-	LEAF_NODE_HEADER_SIZE      = COMMON_NODE_HEADER_SIZE + LEAF_NODE_NUM_CELLS_SIZE
+	LEAF_NODE_NEXT_LEAF_SIZE   = unsafe.Sizeof(uint32(0))
+	LEAF_NODE_NEXT_LEAF_OFFSET = LEAF_NODE_NUM_CELLS_OFFSET + LEAF_NODE_NUM_CELLS_SIZE
+	LEAF_NODE_HEADER_SIZE      = COMMON_NODE_HEADER_SIZE + LEAF_NODE_NUM_CELLS_SIZE + LEAF_NODE_NEXT_LEAF_SIZE
 )
 
 /* Leaf Node Body Layout */
@@ -392,15 +394,12 @@ func (table *Table) doMetaCommand(input string) MetaCommandResult {
 }
 
 func (table *Table) start() *Cursor {
-	cursor := new(Cursor)
-	cursor.table = table
-	cursor.pageNum = table.rootPageNum
-	cursor.cellNum = 0
+	cursor := table.find(0)
 
-	rootNode := LeafNode{table.pager.getPage(table.rootPageNum)}
-	numCells := rootNode.getNumCells()
-
+	node := LeafNode{table.pager.getPage(cursor.pageNum)}
+	numCells := node.getNumCells()
 	cursor.endOfTable = (numCells == 0)
+
 	return cursor
 }
 
@@ -568,7 +567,15 @@ func (cursor *Cursor) advance() {
 
 	cursor.cellNum += 1
 	if cursor.cellNum >= node.getNumCells() {
-		cursor.endOfTable = true
+		/* Advance to next leaf node */
+		nextPageNum := node.getNextLeaf()
+		if nextPageNum == 0 {
+			/* This was rightmost leaf */
+			cursor.endOfTable = true
+		} else {
+			cursor.pageNum = nextPageNum
+			cursor.cellNum = 0
+		}
 	}
 }
 
@@ -578,7 +585,7 @@ func (cursor *Cursor) insertLeafNode(key uint32, value *Row) {
 
 	if numCells >= uint32(LEAF_NODE_MAX_CELLS) {
 		// Node full
-		cursor.splitAndInsertLeafNode(value)
+		cursor.splitAndInsertLeafNode(key, value)
 		return
 	}
 
@@ -595,7 +602,7 @@ func (cursor *Cursor) insertLeafNode(key uint32, value *Row) {
 	value.serialize(node.value(cursor.cellNum))
 }
 
-func (cursor *Cursor) splitAndInsertLeafNode(value *Row) {
+func (cursor *Cursor) splitAndInsertLeafNode(key uint32, value *Row) {
 	/*
 		Create a new node and move half the cells over.
 		Insert the new value in one of the two nodes.
@@ -605,7 +612,8 @@ func (cursor *Cursor) splitAndInsertLeafNode(value *Row) {
 	newPageNum := cursor.table.pager.getUnusedPageNum()
 	newNode := LeafNode{cursor.table.pager.getPage(newPageNum)}
 	newNode.initialize()
-
+	newNode.setNextLeaf(oldNode.getNextLeaf())
+	oldNode.setNextLeaf(newPageNum)
 	/*
 		All existing keys plus new key should be divided
 		evenly between old (left) and new (right) nodes.
@@ -623,7 +631,8 @@ func (cursor *Cursor) splitAndInsertLeafNode(value *Row) {
 		destination := destinationNode.cell(indexWithinNode)
 
 		if i == cursor.cellNum {
-			value.serialize(destination)
+			value.serialize(destinationNode.value(indexWithinNode))
+			destinationNode.setKey(indexWithinNode, key)
 		} else if i > cursor.cellNum {
 			copy(((*[LEAF_NODE_CELL_SIZE]byte)(destination))[:],
 				((*[LEAF_NODE_CELL_SIZE]byte)(oldNode.cell(i - 1)))[:])
@@ -696,10 +705,15 @@ func (node LeafNode) internalNodeKey(keyNum uint32) unsafe.Pointer {
 	return unsafe.Pointer(uintptr(node.internalNodeCell(keyNum)) + INTERNAL_NODE_CHILD_SIZE)
 }
 
+func (node LeafNode) nextLeaf() unsafe.Pointer {
+	return unsafe.Pointer(uintptr(node.pointer) + LEAF_NODE_NEXT_LEAF_OFFSET)
+}
+
 func (node LeafNode) initialize() {
 	node.setNodeType(NODE_LEAF)
 	node.setNodeRoot(false)
 	node.setNumCells(0)
+	node.setNextLeaf(0)
 }
 
 func (node LeafNode) initializeInternalNode() {
@@ -791,6 +805,14 @@ func (node LeafNode) getInternalNodeKey(keyNum uint32) uint32 {
 
 func (node LeafNode) setInternalNodeKey(keyNum, val uint32) {
 	byteOrder.PutUint32(((*[INTERNAL_NODE_KEY_SIZE]byte)(node.internalNodeKey(keyNum)))[:], val)
+}
+
+func (node LeafNode) getNextLeaf() uint32 {
+	return byteOrder.Uint32(((*[LEAF_NODE_NEXT_LEAF_SIZE]byte)(node.nextLeaf()))[:])
+}
+
+func (node LeafNode) setNextLeaf(val uint32) {
+	byteOrder.PutUint32(((*[LEAF_NODE_NEXT_LEAF_SIZE]byte)(node.nextLeaf()))[:], val)
 }
 
 // generic methods, each node will correspond to one page
