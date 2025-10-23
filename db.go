@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"fmt"
 	"os"
+	"strconv"
 	"strings"
 	"unsafe"
 )
@@ -28,6 +29,8 @@ type PrepareResult int
 
 const (
 	PREPARE_SUCCESS PrepareResult = iota
+	PREPARE_NEGATIVE_ID
+	PREPARE_STRING_TOO_LONG
 	PREPARE_SYNTAX_ERROR
 	PREPARE_UNRECOGNIZED_STATEMENT
 )
@@ -78,7 +81,9 @@ func (row *Row) deserialize(source unsafe.Pointer) {
 }
 
 func (row Row) String() string {
-	return fmt.Sprintf("(%d, %s, %s)", row.id, string(row.username[:]), string(row.email[:]))
+	username := strings.TrimRightFunc(string(row.username[:]), func(r rune) bool { return r == '\x00' })
+	email := strings.TrimRightFunc(string(row.email[:]), func(r rune) bool { return r == '\x00' })
+	return fmt.Sprintf("(%d, %s, %s)", row.id, username, email)
 }
 
 type Statement struct {
@@ -88,17 +93,7 @@ type Statement struct {
 
 func (statement *Statement) prepare(input string) PrepareResult {
 	if strings.HasPrefix(input, "insert") {
-		statement.typ = STATEMENT_INSERT
-		var username, email string
-		assigned, err := fmt.Sscanf(input, "insert %d %s %s", &statement.row.id, &username, &email)
-		if assigned < 3 || err != nil {
-			return PREPARE_SYNTAX_ERROR
-		}
-
-		copy(statement.row.username[:], []byte(username))
-		copy(statement.row.email[:], []byte(email))
-
-		return PREPARE_SUCCESS
+		return statement.prepareInsert(input)
 	}
 
 	if strings.HasPrefix(input, "select") {
@@ -107,6 +102,43 @@ func (statement *Statement) prepare(input string) PrepareResult {
 	}
 
 	return PREPARE_UNRECOGNIZED_STATEMENT
+}
+
+func (statement *Statement) prepareInsert(input string) PrepareResult {
+	statement.typ = STATEMENT_INSERT
+
+	fields := strings.Fields(input)
+	if len(fields) != 4 {
+		return PREPARE_SYNTAX_ERROR
+	}
+	ids, username, email := fields[1], fields[2], fields[3]
+
+	if ids == "" || username == "" || email == "" {
+		return PREPARE_SYNTAX_ERROR
+	}
+
+	id, err := strconv.Atoi(ids)
+	if err != nil {
+		return PREPARE_SYNTAX_ERROR
+	}
+
+	if id < 0 {
+		return PREPARE_NEGATIVE_ID
+	}
+
+	if len(username) > COLUMN_USERNAME_SIZE {
+		return PREPARE_STRING_TOO_LONG
+	}
+
+	if len(email) > COLUMN_EMAIL_SIZE {
+		return PREPARE_STRING_TOO_LONG
+	}
+
+	statement.row.id = uint32(id)
+	copy(statement.row.username[:], []byte(username))
+	copy(statement.row.email[:], []byte(email))
+
+	return PREPARE_SUCCESS
 }
 
 type Table struct {
@@ -122,6 +154,7 @@ func (table *Table) rowSlot(rowNum uint32) unsafe.Pointer {
 		page = unsafe.Pointer(&bytes[0])
 		table.pages[pageNum] = page
 	}
+
 	rowoffset := rowNum % uint32(ROWS_PER_PAGE)
 	byteoffset := rowoffset * uint32(ROW_SIZE)
 	return unsafe.Pointer(uintptr(page) + uintptr(byteoffset))
@@ -197,6 +230,12 @@ func main() {
 		prepareResult := statement.prepare(input)
 		switch prepareResult {
 		case PREPARE_SUCCESS:
+		case PREPARE_NEGATIVE_ID:
+			fmt.Println("ID must be positive.")
+			continue
+		case PREPARE_STRING_TOO_LONG:
+			fmt.Println("String is too long.")
+			continue
 		case PREPARE_SYNTAX_ERROR:
 			fmt.Println("Syntax error. Could not parse statement.")
 			continue
@@ -213,25 +252,3 @@ func main() {
 		}
 	}
 }
-
-// func directlyExec() {
-// 	// fmt.Println(table)
-
-// 	statement := Statement{}
-// 	statement.prepare("insert 1 cstack foo@bar.com")
-// 	fmt.Println(statement.row)
-// 	table := new(Table)
-// 	row := Row{}
-// 	rp := table.rowSlot(table.numRows)
-// 	row.deserialize(rp)
-// 	fmt.Println(row)
-// 	// fmt.Println(table)
-// 	statement.row.serialize(rp)
-// 	row.deserialize(rp)
-// 	fmt.Println(row)
-// 	fmt.Println(table)
-
-// 	fmt.Println(rp)
-
-// 	table.rowSlot()
-// }
