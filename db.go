@@ -103,6 +103,8 @@ const (
 	INTERNAL_NODE_KEY_SIZE   = unsafe.Sizeof(uint32(0))
 	INTERNAL_NODE_CHILD_SIZE = unsafe.Sizeof(uint32(0))
 	INTERNAL_NODE_CELL_SIZE  = INTERNAL_NODE_CHILD_SIZE + INTERNAL_NODE_KEY_SIZE
+	/* Keep this small for testing */
+	INTERNAL_NODE_MAX_CELLS = 3
 )
 
 /* Leaf Node Header Layout */
@@ -301,7 +303,7 @@ func (pager *Pager) flush(pageNum int) {
 
 func (pager *Pager) printTree(pageNum uint32, indentationLevel int) {
 	indent := func(level int) {
-		for i := 0; i < level; i++ {
+		for range level {
 			fmt.Print("  ")
 		}
 	}
@@ -450,22 +452,9 @@ func (table *Table) findLeafNode(pageNum, key uint32) *Cursor {
 
 func (table *Table) findInternalNode(pageNum, key uint32) *Cursor {
 	node := LeafNode{table.pager.getPage(pageNum)}
-	numKeys := node.getInternalNodeNumKeys()
 
-	/* Binary search to find index of child to search */
-	minIndex := uint32(0)
-	maxIndex := numKeys
-	for minIndex != maxIndex {
-		index := (minIndex + maxIndex) / 2
-		keyToRight := node.getInternalNodeKey(index)
-		if keyToRight >= key {
-			maxIndex = index
-		} else {
-			minIndex = index + 1
-		}
-	}
-
-	childNum := node.getInternalNodeChild(minIndex)
+	childIndex := node.findInternalNodeChild(key)
+	childNum := node.getInternalNodeChild(childIndex)
 	child := LeafNode{table.pager.getPage(childNum)}
 	switch child.getNodeType() {
 	case NODE_LEAF:
@@ -500,6 +489,44 @@ func (table *Table) createNewRoot(rightChildPageNum uint32) {
 	leftChildMaxKey := leftChild.getNodeMaxKey()
 	root.setInternalNodeKey(0, leftChildMaxKey)
 	root.setInternalNodeRightChild(rightChildPageNum)
+
+}
+
+func (table *Table) insertInternalNode(parentPageNum, childPageNum uint32) {
+	/*
+		Add a new child/key pair to parent that corresponds to child
+	*/
+	parent := LeafNode{table.pager.getPage(parentPageNum)}
+	child := LeafNode{table.pager.getPage(childPageNum)}
+	childMaxKey := child.getNodeMaxKey()
+	index := parent.findInternalNodeChild(childMaxKey)
+
+	originalNumKeys := parent.getInternalNodeNumKeys()
+	parent.setInternalNodeNumKeys(originalNumKeys + 1)
+
+	if originalNumKeys >= INTERNAL_NODE_MAX_CELLS {
+		fmt.Println("Need to implement splitting internal node")
+		os.Exit(1)
+	}
+
+	rightChildPageNum := parent.getInternalNodeRightChild()
+	rightChild := LeafNode{table.pager.getPage(rightChildPageNum)}
+
+	if childMaxKey > rightChild.getNodeMaxKey() {
+		/* Replace right child */
+		parent.setInternalNodeChild(originalNumKeys, rightChildPageNum)
+		parent.setInternalNodeKey(originalNumKeys, rightChild.getNodeMaxKey())
+		parent.setInternalNodeRightChild(childPageNum)
+	} else {
+		for i := originalNumKeys; i > index; i-- {
+			destination := parent.internalNodeCell(i)
+			source := parent.internalNodeCell(i - 1)
+			copy(((*[INTERNAL_NODE_CELL_SIZE]byte)(destination))[:],
+				((*[INTERNAL_NODE_CELL_SIZE]byte)(source))[:])
+		}
+		parent.setInternalNodeChild(index, childPageNum)
+		parent.setInternalNodeKey(index, childMaxKey)
+	}
 }
 
 func (table *Table) close() {
@@ -520,7 +547,7 @@ func (table *Table) close() {
 		os.Exit(1)
 	}
 
-	for i := 0; i < TABLE_MAX_PAGES; i++ {
+	for i := range TABLE_MAX_PAGES {
 		page := pager.pages[i]
 		if page != nil {
 			pager.pages[i] = nil
@@ -609,9 +636,11 @@ func (cursor *Cursor) splitAndInsertLeafNode(key uint32, value *Row) {
 		Update parent or create a new parent.
 	*/
 	oldNode := LeafNode{cursor.table.pager.getPage(cursor.pageNum)}
+	oldMax := oldNode.getNodeMaxKey()
 	newPageNum := cursor.table.pager.getUnusedPageNum()
 	newNode := LeafNode{cursor.table.pager.getPage(newPageNum)}
 	newNode.initialize()
+	newNode.setParent(oldNode.getParent())
 	newNode.setNextLeaf(oldNode.getNextLeaf())
 	oldNode.setNextLeaf(newPageNum)
 	/*
@@ -649,8 +678,12 @@ func (cursor *Cursor) splitAndInsertLeafNode(key uint32, value *Row) {
 	if oldNode.isNodeRoot() {
 		cursor.table.createNewRoot(newPageNum)
 	} else {
-		fmt.Println("Need to implement updating parent after split")
-		os.Exit(1)
+		parentPageNum := oldNode.getParent()
+		newMax := oldNode.getNodeMaxKey()
+		parent := LeafNode{cursor.table.pager.getPage(parentPageNum)}
+
+		parent.updateInternalNodeKey(oldMax, newMax)
+		cursor.table.insertInternalNode(parentPageNum, newPageNum)
 	}
 }
 
@@ -709,6 +742,10 @@ func (node LeafNode) nextLeaf() unsafe.Pointer {
 	return unsafe.Pointer(uintptr(node.pointer) + LEAF_NODE_NEXT_LEAF_OFFSET)
 }
 
+func (node LeafNode) parent() unsafe.Pointer {
+	return unsafe.Pointer(uintptr(node.pointer) + PARENT_POINTER_OFFSET)
+}
+
 func (node LeafNode) initialize() {
 	node.setNodeType(NODE_LEAF)
 	node.setNodeRoot(false)
@@ -720,6 +757,35 @@ func (node LeafNode) initializeInternalNode() {
 	node.setNodeType(NODE_INTERNAL)
 	node.setNodeRoot(false)
 	node.setInternalNodeNumKeys(0)
+}
+
+func (node LeafNode) updateInternalNodeKey(oldKey, newKey uint32) {
+	oldChildIndex := node.findInternalNodeChild(oldKey)
+	node.setInternalNodeKey(oldChildIndex, newKey)
+}
+
+func (node LeafNode) findInternalNodeChild(key uint32) uint32 {
+	/*
+		Return the index of the child which should contain
+		the given key.
+	*/
+
+	numKeys := node.getInternalNodeNumKeys()
+
+	/* Binary search */
+	minIndex := uint32(0)
+	maxIndex := numKeys
+	for minIndex != maxIndex {
+		index := (minIndex + maxIndex) / 2
+		keyToRight := node.getInternalNodeKey(index)
+		if keyToRight >= key {
+			maxIndex = index
+		} else {
+			minIndex = index + 1
+		}
+	}
+
+	return minIndex
 }
 
 func (node LeafNode) getNodeMaxKey() uint32 {
@@ -813,6 +879,14 @@ func (node LeafNode) getNextLeaf() uint32 {
 
 func (node LeafNode) setNextLeaf(val uint32) {
 	byteOrder.PutUint32(((*[LEAF_NODE_NEXT_LEAF_SIZE]byte)(node.nextLeaf()))[:], val)
+}
+
+func (node LeafNode) getParent() uint32 {
+	return byteOrder.Uint32(((*[PARENT_POINTER_SIZE]byte)(node.parent()))[:])
+}
+
+func (node LeafNode) setParent(val uint32) {
+	byteOrder.PutUint32(((*[PARENT_POINTER_SIZE]byte)(node.parent()))[:], val)
 }
 
 // generic methods, each node will correspond to one page
