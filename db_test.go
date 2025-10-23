@@ -61,7 +61,7 @@ func TestDB(t *testing.T) {
 	t.Run("prints error message when table is full", func(t *testing.T) {
 		removeDbFile()
 		var script []string
-		for i := 0; i <= int(TABLE_MAX_ROWS); i++ {
+		for i := 0; i <= int(LEAF_NODE_MAX_CELLS); i++ {
 			script = append(script, fmt.Sprintf("insert %d user%d person%d@example.com", i, i, i))
 		}
 		script = append(script, ".exit")
@@ -155,6 +155,56 @@ func TestDB(t *testing.T) {
 			"db > ",
 		}
 		if !reflect.DeepEqual(result2, expect2) {
+			t.FailNow()
+		}
+	})
+
+	t.Run("allows printing out the structure of a one-node btree", func(t *testing.T) {
+		removeDbFile()
+		ords := []int{3, 1, 2}
+		var script []string
+		for _, ord := range ords {
+			script = append(script, fmt.Sprintf("insert %d user%d person%d@example.com", ord, ord, ord))
+		}
+		script = append(script, []string{
+			".btree",
+			".exit",
+		}...)
+		result := runScript(script)
+		expect := []string{
+			"db > Executed.",
+			"db > Executed.",
+			"db > Executed.",
+			"db > Tree:",
+			"leaf (size 3)",
+			"  - 0 : 3",
+			"  - 1 : 1",
+			"  - 2 : 2",
+			"db > ",
+		}
+		if !reflect.DeepEqual(result, expect) {
+			t.FailNow()
+		}
+	})
+
+	t.Run("prints constants", func(t *testing.T) {
+		removeDbFile()
+		script := []string{
+			".constants",
+			".exit",
+		}
+		result := runScript(script)
+		expect := []string{
+			"db > Constants:",
+			"ROW_SIZE: 291",
+			"COMMON_NODE_HEADER_SIZE: 6",
+			"LEAF_NODE_HEADER_SIZE: 10",
+			"LEAF_NODE_CELL_SIZE: 295",
+			"LEAF_NODE_SPACE_FOR_CELLS: 4086",
+			"LEAF_NODE_MAX_CELLS: 13",
+			"db > ",
+		}
+		if !reflect.DeepEqual(result, expect) {
 			t.FailNow()
 		}
 	})

@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"encoding/binary"
 	"fmt"
 	"io"
 	"os"
@@ -9,6 +10,8 @@ import (
 	"strings"
 	"unsafe"
 )
+
+var byteOrder = chooseByteOrder()
 
 const PROMPT = "db > "
 
@@ -55,14 +58,48 @@ const (
 	ID_OFFSET       = unsafe.Offsetof(Row{}.id)
 	USERNAME_OFFSET = unsafe.Offsetof(Row{}.username)
 	EMAIL_OFFSET    = unsafe.Offsetof(Row{}.email)
-	ROW_SIZE        = unsafe.Sizeof(Row{})
+	ROW_SIZE        = ID_SIZE + USERNAME_SIZE + EMAIL_SIZE
 )
 
 const (
 	PAGE_SIZE       = 4096
 	TABLE_MAX_PAGES = 100
-	ROWS_PER_PAGE   = PAGE_SIZE / ROW_SIZE
-	TABLE_MAX_ROWS  = ROWS_PER_PAGE * TABLE_MAX_PAGES
+)
+
+type NodeType int
+
+const (
+	NODE_INTERNAL NodeType = iota
+	NODE_LEAF
+)
+
+/* Common Node Header Layout */
+const (
+	NODE_TYPE_SIZE          = unsafe.Sizeof(uint8(0))
+	NODE_TYPE_OFFSET        = 0
+	IS_ROOT_SIZE            = unsafe.Sizeof(uint8(0))
+	IS_ROOT_OFFSET          = NODE_TYPE_SIZE
+	PARENT_POINTER_SIZE     = unsafe.Sizeof(uint32(0))
+	PARENT_POINTER_OFFSET   = IS_ROOT_OFFSET + IS_ROOT_SIZE
+	COMMON_NODE_HEADER_SIZE = NODE_TYPE_SIZE + IS_ROOT_SIZE + PARENT_POINTER_SIZE
+)
+
+/* Leaf Node Header Layout */
+const (
+	LEAF_NODE_NUM_CELLS_SIZE   = unsafe.Sizeof(uint32(0))
+	LEAF_NODE_NUM_CELLS_OFFSET = COMMON_NODE_HEADER_SIZE
+	LEAF_NODE_HEADER_SIZE      = COMMON_NODE_HEADER_SIZE + LEAF_NODE_NUM_CELLS_SIZE
+)
+
+/* Leaf Node Body Layout */
+const (
+	LEAF_NODE_KEY_SIZE        = unsafe.Sizeof(uint32(0))
+	LEAF_NODE_KEY_OFFSET      = 0
+	LEAF_NODE_VALUE_SIZE      = ROW_SIZE
+	LEAF_NODE_VALUE_OFFSET    = LEAF_NODE_KEY_OFFSET + LEAF_NODE_KEY_SIZE
+	LEAF_NODE_CELL_SIZE       = LEAF_NODE_KEY_SIZE + LEAF_NODE_VALUE_SIZE
+	LEAF_NODE_SPACE_FOR_CELLS = PAGE_SIZE - LEAF_NODE_HEADER_SIZE
+	LEAF_NODE_MAX_CELLS       = LEAF_NODE_SPACE_FOR_CELLS / LEAF_NODE_CELL_SIZE
 )
 
 type Row struct {
@@ -145,6 +182,7 @@ func (statement *Statement) prepareInsert(input string) PrepareResult {
 type Pager struct {
 	file       *os.File
 	fileLength int64
+	numPages   uint32
 	pages      [TABLE_MAX_PAGES]unsafe.Pointer
 }
 
@@ -160,7 +198,17 @@ func pagerOpen(filename string) *Pager {
 		os.Exit(1)
 	}
 
-	return &Pager{file: file, fileLength: fileInfo.Size()}
+	pager := new(Pager)
+	pager.file = file
+	pager.fileLength = fileInfo.Size()
+	pager.numPages = uint32(pager.fileLength / PAGE_SIZE)
+
+	if fileInfo.Size()%PAGE_SIZE != 0 {
+		fmt.Println("Db file is not a whole number of pages. Corrupt file.")
+		os.Exit(1)
+	}
+
+	return pager
 }
 
 func (pager *Pager) getPage(pageNum uint32) unsafe.Pointer {
@@ -192,24 +240,28 @@ func (pager *Pager) getPage(pageNum uint32) unsafe.Pointer {
 		}
 
 		pager.pages[pageNum] = page
+
+		if pageNum >= pager.numPages {
+			pager.numPages = pageNum + 1
+		}
 	}
 
 	return pager.pages[pageNum]
 }
 
-func (pager *Pager) flush(pageNum int, size int) {
+func (pager *Pager) flush(pageNum int) {
 	if pager.pages[pageNum] == nil {
 		fmt.Println("Tried to flush null page.")
 		os.Exit(1)
 	}
 
-	_, err := pager.file.Seek(int64(pageNum*size), io.SeekStart)
+	_, err := pager.file.Seek(int64(pageNum*PAGE_SIZE), io.SeekStart)
 	if err != nil {
 		fmt.Printf("Error seeking: %s\n", err)
 		os.Exit(1)
 	}
 
-	t := (*[PAGE_SIZE]byte)(pager.pages[pageNum])[:size]
+	t := (*[PAGE_SIZE]byte)(pager.pages[pageNum])[:PAGE_SIZE]
 	_, err = pager.file.Write(t)
 
 	if err != nil {
@@ -219,8 +271,8 @@ func (pager *Pager) flush(pageNum int, size int) {
 }
 
 type Table struct {
-	pager   *Pager
-	numRows uint32
+	pager       *Pager
+	rootPageNum uint32
 }
 
 func (table *Table) execute(statement *Statement) ExecuteResult {
@@ -234,14 +286,17 @@ func (table *Table) execute(statement *Statement) ExecuteResult {
 }
 
 func (table *Table) executeInsert(statement *Statement) ExecuteResult {
-	if table.numRows >= uint32(TABLE_MAX_ROWS) {
+	node := LeafNode{table.pager.getPage(table.rootPageNum)}
+	numCell := node.getNumCells()
+
+	if numCell >= uint32(LEAF_NODE_MAX_CELLS) {
 		return EXECUTE_TABLE_FULL
 	}
 
+	row := &statement.row
 	cursor := table.end()
 
-	statement.row.serialize(cursor.value())
-	table.numRows++
+	cursor.insertLeafNode(row.id, row)
 	cursor = nil
 	return EXECUTE_SUCCESS
 }
@@ -262,6 +317,14 @@ func (table *Table) doMetaCommand(input string) MetaCommandResult {
 	if input == ".exit" {
 		table.close()
 		os.Exit(0)
+	} else if strings.Compare(input, ".btree") == 0 {
+		fmt.Println("Tree:")
+		fmt.Print(LeafNode{table.pager.getPage(0)})
+		return META_COMMAND_SUCCESS
+	} else if strings.Compare(input, ".constants") == 0 {
+		fmt.Println("Constants:")
+		printConstants()
+		return META_COMMAND_SUCCESS
 	}
 	return META_COMMAND_UNRECOGNIZED_COMMAND
 }
@@ -269,40 +332,38 @@ func (table *Table) doMetaCommand(input string) MetaCommandResult {
 func (table *Table) start() *Cursor {
 	cursor := new(Cursor)
 	cursor.table = table
-	cursor.rowNum = 0
-	cursor.endOfTable = (table.numRows == 0)
+	cursor.pageNum = table.rootPageNum
+	cursor.cellNum = 0
+
+	rootNode := LeafNode{table.pager.getPage(table.rootPageNum)}
+	numCells := rootNode.getNumCells()
+
+	cursor.endOfTable = (numCells == 0)
 	return cursor
 }
 
 func (table *Table) end() *Cursor {
 	cursor := new(Cursor)
 	cursor.table = table
-	cursor.rowNum = table.numRows
+	cursor.pageNum = table.rootPageNum
+
+	rootNode := LeafNode{table.pager.getPage(table.rootPageNum)}
+	numCells := rootNode.getNumCells()
+	cursor.cellNum = numCells
 	cursor.endOfTable = true
 	return cursor
 }
 
 func (table *Table) close() {
 	pager := table.pager
-	numFullPages := table.numRows / uint32(ROWS_PER_PAGE)
 
-	for i := 0; i < int(numFullPages); i++ {
+	for i := 0; i < int(pager.numPages); i++ {
 		if pager.pages[i] == nil {
 			continue
 		}
 
-		pager.flush(i, PAGE_SIZE)
+		pager.flush(i)
 		pager.pages[i] = nil
-	}
-
-	numAdditionalRows := table.numRows % uint32(ROWS_PER_PAGE)
-	if numAdditionalRows > 0 {
-		pageNum := numFullPages
-		if pager.pages[pageNum] != nil {
-			pager.flush(int(pageNum), int(numAdditionalRows)*int(ROW_SIZE))
-
-			pager.pages[pageNum] = nil
-		}
 	}
 
 	err := pager.file.Close()
@@ -323,36 +384,133 @@ func (table *Table) close() {
 
 func dbOpen(filename string) *Table {
 	pager := pagerOpen(filename)
-	numRows := pager.fileLength / int64(ROW_SIZE)
 
-	return &Table{pager: pager, numRows: uint32(numRows)}
+	table := new(Table)
+	table.pager = pager
+	table.rootPageNum = 0
+
+	if pager.numPages == 0 {
+		// New database file. Initialize page 0 as leaf node.
+		rootNode := LeafNode{pager.getPage(0)}
+		rootNode.initialize()
+	}
+
+	return table
 }
 
 type Cursor struct {
 	table      *Table
-	rowNum     uint32
+	pageNum    uint32
+	cellNum    uint32
 	endOfTable bool // Indicates a position one past the last element
 }
 
 func (cursor *Cursor) value() unsafe.Pointer {
-	rowNum := cursor.rowNum
-	pageNum := rowNum / uint32(ROWS_PER_PAGE)
-	page := cursor.table.pager.getPage(pageNum)
+	pageNum := cursor.pageNum
+	page := LeafNode{cursor.table.pager.getPage(pageNum)}
 
-	rowoffset := rowNum % uint32(ROWS_PER_PAGE)
-	byteoffset := rowoffset * uint32(ROW_SIZE)
-	return unsafe.Pointer(uintptr(page) + uintptr(byteoffset))
+	return page.value(cursor.cellNum)
 }
 
 func (cursor *Cursor) advance() {
-	cursor.rowNum += 1
-	if cursor.rowNum >= cursor.table.numRows {
+	pageNum := cursor.pageNum
+	node := LeafNode{cursor.table.pager.getPage(pageNum)}
+
+	cursor.cellNum += 1
+	if cursor.cellNum >= node.getNumCells() {
 		cursor.endOfTable = true
 	}
 }
 
+func (cursor *Cursor) insertLeafNode(key uint32, value *Row) {
+	node := LeafNode{cursor.table.pager.getPage(cursor.pageNum)}
+	numCells := node.getNumCells()
+
+	if numCells >= uint32(LEAF_NODE_MAX_CELLS) {
+		// Node full
+		fmt.Println("Need to implement splitting a leaf node.")
+		os.Exit(1)
+	}
+
+	if cursor.cellNum < numCells {
+		// Make room for new cell
+		for i := numCells; i > cursor.cellNum; i-- {
+			copy(((*[LEAF_NODE_CELL_SIZE]byte)(node.cell(i)))[:],
+				((*[LEAF_NODE_CELL_SIZE]byte)(node.cell(i - 1)))[:])
+		}
+	}
+
+	node.setNumCells(node.getNumCells() + 1)
+	node.setKey(cursor.cellNum, key)
+	value.serialize(node.value(cursor.cellNum))
+}
+
+type LeafNode struct {
+	pointer unsafe.Pointer
+}
+
+// chang return type from uint32 to unsafe.Pointer
+// possible misuse of unsafe.Pointer
+// Conversion of a uintptr back to Pointer is not valid in general.
+func (node LeafNode) numCells() unsafe.Pointer {
+	return unsafe.Pointer(uintptr(node.pointer) + LEAF_NODE_NUM_CELLS_OFFSET)
+}
+
+func (node LeafNode) cell(cellNum uint32) unsafe.Pointer {
+	return unsafe.Pointer(uintptr(node.pointer) + LEAF_NODE_HEADER_SIZE + uintptr(cellNum)*LEAF_NODE_CELL_SIZE)
+}
+
+func (node LeafNode) key(cellNum uint32) unsafe.Pointer {
+	return node.cell(cellNum)
+}
+
+func (node LeafNode) value(cellNum uint32) unsafe.Pointer {
+	return unsafe.Pointer(uintptr(node.cell(cellNum)) + LEAF_NODE_KEY_SIZE)
+}
+
+func (node LeafNode) initialize() {
+	node.setNumCells(0)
+}
+
+func (node LeafNode) String() string {
+	str := ""
+	numCells := node.getNumCells()
+	str += fmt.Sprintf("leaf (size %d)\n", numCells)
+	for i := range numCells {
+		key := node.getKey(i)
+		str += fmt.Sprintf("  - %d : %d\n", i, key)
+	}
+	return str
+}
+
+func (node LeafNode) getNumCells() uint32 {
+	// return getNodeValue(node.pointer, LEAF_NODE_NUM_CELLS_SIZE, LEAF_NODE_NUM_CELLS_OFFSET)
+	return byteOrder.Uint32(((*[LEAF_NODE_NUM_CELLS_SIZE]byte)(node.numCells()))[:])
+}
+
+func (node LeafNode) setNumCells(val uint32) {
+	byteOrder.PutUint32(((*[LEAF_NODE_NUM_CELLS_SIZE]byte)(node.numCells()))[:], val)
+}
+
+func (node LeafNode) getKey(cellNum uint32) uint32 {
+	return byteOrder.Uint32(((*[LEAF_NODE_KEY_SIZE]byte)(node.key(cellNum)))[:])
+}
+
+func (node LeafNode) setKey(cellNum uint32, val uint32) {
+	byteOrder.PutUint32(((*[LEAF_NODE_KEY_SIZE]byte)(node.key(cellNum)))[:], val)
+}
+
 func printPrompt() {
 	fmt.Print(PROMPT)
+}
+
+func printConstants() {
+	fmt.Printf("ROW_SIZE: %d\n", ROW_SIZE)
+	fmt.Printf("COMMON_NODE_HEADER_SIZE: %d\n", COMMON_NODE_HEADER_SIZE)
+	fmt.Printf("LEAF_NODE_HEADER_SIZE: %d\n", LEAF_NODE_HEADER_SIZE)
+	fmt.Printf("LEAF_NODE_CELL_SIZE: %d\n", LEAF_NODE_CELL_SIZE)
+	fmt.Printf("LEAF_NODE_SPACE_FOR_CELLS: %d\n", LEAF_NODE_SPACE_FOR_CELLS)
+	fmt.Printf("LEAF_NODE_MAX_CELLS: %d\n", LEAF_NODE_MAX_CELLS)
 }
 
 func main() {
@@ -410,5 +568,14 @@ func main() {
 		case EXECUTE_TABLE_FULL:
 			fmt.Println("Error: Table full.")
 		}
+	}
+}
+
+func chooseByteOrder() binary.ByteOrder {
+	b := uint16(0xff)                      // one byte
+	if *(*byte)(unsafe.Pointer(&b)) == 0 { // in big-endian, msb would be stored at the lowest memory address, the 0xff value has been "truncated" to 0x00
+		return binary.BigEndian
+	} else {
+		return binary.LittleEndian
 	}
 }
