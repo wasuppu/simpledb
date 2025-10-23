@@ -309,7 +309,7 @@ func (pager *Pager) printTree(pageNum uint32, indentationLevel int) {
 		numKeys := node.getNumCells()
 		indent(indentationLevel)
 		fmt.Printf("- leaf (size %d)\n", numKeys)
-		for i := uint32(0); i < numKeys; i++ {
+		for i := range numKeys {
 			indent(indentationLevel + 1)
 			fmt.Printf("- %d\n", node.getKey(i))
 		}
@@ -416,10 +416,8 @@ func (table *Table) find(key uint32) *Cursor {
 	if rootNode.getNodeType() == NODE_LEAF {
 		return table.findLeafNode(rootPageNum, key)
 	} else {
-		fmt.Println("Need to implement searching an internal node")
-		os.Exit(1)
+		return table.findInternalNode(rootPageNum, key)
 	}
-	return nil
 }
 
 func (table *Table) findLeafNode(pageNum, key uint32) *Cursor {
@@ -449,6 +447,34 @@ func (table *Table) findLeafNode(pageNum, key uint32) *Cursor {
 
 	cursor.cellNum = minIndex
 	return cursor
+}
+
+func (table *Table) findInternalNode(pageNum, key uint32) *Cursor {
+	node := LeafNode{table.pager.getPage(pageNum)}
+	numKeys := node.getInternalNodeNumKeys()
+
+	/* Binary search to find index of child to search */
+	minIndex := uint32(0)
+	maxIndex := numKeys
+	for minIndex != maxIndex {
+		index := (minIndex + maxIndex) / 2
+		keyToRight := node.getInternalNodeKey(index)
+		if keyToRight >= key {
+			maxIndex = index
+		} else {
+			minIndex = index + 1
+		}
+	}
+
+	childNum := node.getInternalNodeChild(minIndex)
+	child := LeafNode{table.pager.getPage(childNum)}
+	switch child.getNodeType() {
+	case NODE_LEAF:
+		return table.findLeafNode(childNum, key)
+	case NODE_INTERNAL:
+		return table.findInternalNode(childNum, key)
+	}
+	panic("Error: unrecognized node type.")
 }
 
 func (table *Table) createNewRoot(rightChildPageNum uint32) {

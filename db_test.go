@@ -68,7 +68,7 @@ func TestDB(t *testing.T) {
 		result := runScript(script)
 		expect := []string{
 			"db > Executed.",
-			"db > Need to implement searching an internal node",
+			"db > Need to implement updating parent after split",
 			"exit status 1",
 			"",
 		}
@@ -228,9 +228,8 @@ func TestDB(t *testing.T) {
 			"    - 12",
 			"    - 13",
 			"    - 14",
-			"db > Need to implement searching an internal node",
-			"exit status 1",
-			"",
+			"db > Executed.",
+			"db > ",
 		}
 		if !reflect.DeepEqual(result[14:], expect) {
 			t.FailNow()
