@@ -19,6 +19,7 @@ type ExecuteResult int
 
 const (
 	EXECUTE_SUCCESS ExecuteResult = iota
+	EXECUTE_DUPLICATE_KEY
 	EXECUTE_TABLE_FULL
 )
 
@@ -287,14 +288,22 @@ func (table *Table) execute(statement *Statement) ExecuteResult {
 
 func (table *Table) executeInsert(statement *Statement) ExecuteResult {
 	node := LeafNode{table.pager.getPage(table.rootPageNum)}
-	numCell := node.getNumCells()
+	numCells := node.getNumCells()
 
-	if numCell >= uint32(LEAF_NODE_MAX_CELLS) {
+	if numCells >= uint32(LEAF_NODE_MAX_CELLS) {
 		return EXECUTE_TABLE_FULL
 	}
 
 	row := &statement.row
-	cursor := table.end()
+	keyToInsert := row.id
+	cursor := table.find(keyToInsert)
+
+	if cursor.cellNum < numCells {
+		keyAtIndex := node.getKey(cursor.cellNum)
+		if keyAtIndex == keyToInsert {
+			return EXECUTE_DUPLICATE_KEY
+		}
+	}
 
 	cursor.insertLeafNode(row.id, row)
 	cursor = nil
@@ -342,15 +351,50 @@ func (table *Table) start() *Cursor {
 	return cursor
 }
 
-func (table *Table) end() *Cursor {
+/*
+Return the position of the given key.
+If the key is not present, return the position
+where it should be inserted
+*/
+func (table *Table) find(key uint32) *Cursor {
+	rootPageNum := table.rootPageNum
+	rootNode := LeafNode{table.pager.getPage(rootPageNum)}
+
+	if rootNode.getNodeType() == NODE_LEAF {
+		return table.findLeafNode(rootPageNum, key)
+	} else {
+		fmt.Println("Need to implement searching an internal node")
+		os.Exit(1)
+	}
+	return nil
+}
+
+func (table *Table) findLeafNode(pageNum, key uint32) *Cursor {
+	node := LeafNode{table.pager.getPage(pageNum)}
+	numCells := node.getNumCells()
+
 	cursor := new(Cursor)
 	cursor.table = table
-	cursor.pageNum = table.rootPageNum
+	cursor.pageNum = pageNum
 
-	rootNode := LeafNode{table.pager.getPage(table.rootPageNum)}
-	numCells := rootNode.getNumCells()
-	cursor.cellNum = numCells
-	cursor.endOfTable = true
+	// Binary search
+	minIndex := uint32(0)
+	onePastMaxIndex := numCells
+	for onePastMaxIndex != minIndex {
+		index := (minIndex + onePastMaxIndex) / 2
+		keyAtIndex := node.getKey(index)
+		if key == keyAtIndex {
+			cursor.cellNum = index
+			return cursor
+		}
+		if key < keyAtIndex {
+			onePastMaxIndex = index
+		} else {
+			minIndex = index + 1
+		}
+	}
+
+	cursor.cellNum = minIndex
 	return cursor
 }
 
@@ -449,9 +493,8 @@ type LeafNode struct {
 	pointer unsafe.Pointer
 }
 
-// chang return type from uint32 to unsafe.Pointer
-// possible misuse of unsafe.Pointer
-// Conversion of a uintptr back to Pointer is not valid in general.
+// change return type from uint32 to unsafe.Pointer
+// possible misuse of unsafe.Pointer: Conversion of a uintptr back to Pointer is not valid in general.
 func (node LeafNode) numCells() unsafe.Pointer {
 	return unsafe.Pointer(uintptr(node.pointer) + LEAF_NODE_NUM_CELLS_OFFSET)
 }
@@ -469,6 +512,7 @@ func (node LeafNode) value(cellNum uint32) unsafe.Pointer {
 }
 
 func (node LeafNode) initialize() {
+	node.setNodeType(NODE_LEAF)
 	node.setNumCells(0)
 }
 
@@ -484,7 +528,6 @@ func (node LeafNode) String() string {
 }
 
 func (node LeafNode) getNumCells() uint32 {
-	// return getNodeValue(node.pointer, LEAF_NODE_NUM_CELLS_SIZE, LEAF_NODE_NUM_CELLS_OFFSET)
 	return byteOrder.Uint32(((*[LEAF_NODE_NUM_CELLS_SIZE]byte)(node.numCells()))[:])
 }
 
@@ -493,11 +536,47 @@ func (node LeafNode) setNumCells(val uint32) {
 }
 
 func (node LeafNode) getKey(cellNum uint32) uint32 {
-	return byteOrder.Uint32(((*[LEAF_NODE_KEY_SIZE]byte)(node.key(cellNum)))[:])
+	pointer := node.key(cellNum)
+	return byteOrder.Uint32(((*[LEAF_NODE_KEY_SIZE]byte)(pointer))[:])
 }
 
 func (node LeafNode) setKey(cellNum uint32, val uint32) {
 	byteOrder.PutUint32(((*[LEAF_NODE_KEY_SIZE]byte)(node.key(cellNum)))[:], val)
+}
+
+func (node LeafNode) getNodeType() NodeType {
+	return NodeType(node.getNodeValue(NODE_TYPE_SIZE, NODE_TYPE_OFFSET))
+}
+
+func (node LeafNode) setNodeType(typ NodeType) {
+	node.setNodeValue(NODE_TYPE_SIZE, NODE_TYPE_OFFSET, uint32(typ))
+}
+
+// generic methods, each node will correspond to one page
+func (node LeafNode) getNodeValue(size, offset uintptr) uint32 {
+	pointer := node.pointer
+	if size <= 8 {
+		return uint32(((*[PAGE_SIZE]byte)(pointer))[offset])
+	} else if size <= 16 {
+		return uint32(byteOrder.Uint16(((*[PAGE_SIZE]byte)(pointer))[offset : offset+16]))
+	} else if size <= 32 {
+		return byteOrder.Uint32(((*[PAGE_SIZE]byte)(pointer))[offset : offset+32])
+	} else {
+		return byteOrder.Uint32(((*[PAGE_SIZE]byte)(pointer))[offset : offset+size])
+	}
+}
+
+func (node LeafNode) setNodeValue(size, offset uintptr, val uint32) {
+	pointer := node.pointer
+	if size <= 8 {
+		((*[PAGE_SIZE]byte)(pointer))[offset] = uint8(val)
+	} else if size <= 16 {
+		byteOrder.PutUint16(((*[PAGE_SIZE]byte)(pointer))[offset:offset+16], uint16(val))
+	} else if size <= 32 {
+		byteOrder.PutUint32(((*[PAGE_SIZE]byte)(pointer))[offset:offset+32], val)
+	} else {
+		byteOrder.PutUint32(((*[PAGE_SIZE]byte)(pointer))[offset:offset+size], val)
+	}
 }
 
 func printPrompt() {
@@ -565,6 +644,8 @@ func main() {
 		switch table.execute(statement) {
 		case EXECUTE_SUCCESS:
 			fmt.Println("Executed.")
+		case EXECUTE_DUPLICATE_KEY:
+			fmt.Println("Error: Duplicate key.")
 		case EXECUTE_TABLE_FULL:
 			fmt.Println("Error: Table full.")
 		}
