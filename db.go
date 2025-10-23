@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"fmt"
+	"io"
 	"os"
 	"strconv"
 	"strings"
@@ -141,19 +142,90 @@ func (statement *Statement) prepareInsert(input string) PrepareResult {
 	return PREPARE_SUCCESS
 }
 
+type Pager struct {
+	file       *os.File
+	fileLength int64
+	pages      [TABLE_MAX_PAGES]unsafe.Pointer
+}
+
+func pagerOpen(filename string) *Pager {
+	file, err := os.OpenFile(filename, os.O_RDWR|os.O_CREATE, 0600)
+	if err != nil {
+		fmt.Println("Unable to open file")
+		os.Exit(1)
+	}
+	fileInfo, err := file.Stat()
+	if err != nil {
+		fmt.Println("Unable to get file info")
+		os.Exit(1)
+	}
+
+	return &Pager{file: file, fileLength: fileInfo.Size()}
+}
+
+func (pager *Pager) getPage(pageNum uint32) unsafe.Pointer {
+	if pageNum > TABLE_MAX_PAGES {
+		fmt.Printf("Tried to fetch page number out of bounds. %d > %d\n", pageNum, TABLE_MAX_PAGES)
+		os.Exit(1)
+	}
+
+	if pager.pages[pageNum] == nil {
+		// Cache miss. Allocate memory and load from file.
+		bytes := make([]byte, PAGE_SIZE)
+		page := unsafe.Pointer(&bytes[0])
+		numpages := pager.fileLength / PAGE_SIZE
+
+		// We might save a partial page at the end of the file
+		if pager.fileLength%PAGE_SIZE != 0 {
+			numpages += 1
+		}
+
+		if pageNum < uint32(numpages) {
+			pager.file.Seek(int64(pageNum*PAGE_SIZE), io.SeekStart)
+			t := make([]byte, PAGE_SIZE)
+			_, err := pager.file.Read(t)
+			if err != nil {
+				fmt.Printf("Error reading file: %s\n", err)
+				os.Exit(1)
+			}
+			copy(((*[PAGE_SIZE]byte)(page))[:], t)
+		}
+
+		pager.pages[pageNum] = page
+	}
+
+	return pager.pages[pageNum]
+}
+
+func (pager *Pager) flush(pageNum int, size int) {
+	if pager.pages[pageNum] == nil {
+		fmt.Println("Tried to flush null page.")
+		os.Exit(1)
+	}
+
+	_, err := pager.file.Seek(int64(pageNum*PAGE_SIZE), io.SeekStart)
+	if err != nil {
+		fmt.Printf("Error seeking: %s\n", err)
+		os.Exit(1)
+	}
+
+	t := (*[PAGE_SIZE]byte)(pager.pages[pageNum])[:size]
+	_, err = pager.file.Write(t)
+
+	if err != nil {
+		fmt.Printf("Error writing: %s\n", err)
+		os.Exit(1)
+	}
+}
+
 type Table struct {
 	numRows uint32
-	pages   [TABLE_MAX_PAGES]unsafe.Pointer
+	pager   *Pager
 }
 
 func (table *Table) rowSlot(rowNum uint32) unsafe.Pointer {
 	pageNum := rowNum / uint32(ROWS_PER_PAGE)
-	page := table.pages[pageNum]
-	if page == nil {
-		bytes := make([]byte, PAGE_SIZE)
-		page = unsafe.Pointer(&bytes[0])
-		table.pages[pageNum] = page
-	}
+	page := table.pager.getPage(pageNum)
 
 	rowoffset := rowNum % uint32(ROWS_PER_PAGE)
 	byteoffset := rowoffset * uint32(ROW_SIZE)
@@ -190,11 +262,58 @@ func (table *Table) executeSelect() ExecuteResult {
 	return EXECUTE_SUCCESS
 }
 
-func doMetaCommand(input string) MetaCommandResult {
+func (table *Table) doMetaCommand(input string) MetaCommandResult {
 	if input == ".exit" {
+		table.close()
 		os.Exit(0)
 	}
 	return META_COMMAND_UNRECOGNIZED_COMMAND
+}
+
+func (table *Table) close() {
+	pager := table.pager
+	numFullPages := table.numRows / uint32(ROWS_PER_PAGE)
+
+	for i := 0; i < int(numFullPages); i++ {
+		if pager.pages[i] == nil {
+			continue
+		}
+
+		pager.flush(i, PAGE_SIZE)
+		pager.pages[i] = nil
+	}
+
+	numAdditionalRows := table.numRows % uint32(ROWS_PER_PAGE)
+	if numAdditionalRows > 0 {
+		pageNum := numFullPages
+		if pager.pages[pageNum] != nil {
+			pager.flush(int(pageNum), int(numAdditionalRows)*int(ROW_SIZE))
+
+			pager.pages[pageNum] = nil
+		}
+	}
+
+	err := pager.file.Close()
+	if err != nil {
+		fmt.Println("Error closing db file.")
+		os.Exit(1)
+	}
+
+	for i := 0; i < TABLE_MAX_PAGES; i++ {
+		page := pager.pages[i]
+		if page != nil {
+			pager.pages[i] = nil
+		}
+	}
+	pager = nil
+	table = nil
+}
+
+func dbOpen(filename string) *Table {
+	pager := pagerOpen(filename)
+	numRows := pager.fileLength / int64(ROW_SIZE)
+
+	return &Table{pager: pager, numRows: uint32(numRows)}
 }
 
 func printPrompt() {
@@ -202,7 +321,13 @@ func printPrompt() {
 }
 
 func main() {
-	table := new(Table)
+	if len(os.Args) < 2 {
+		fmt.Println("Must supply a database filename.")
+		os.Exit(1)
+	}
+	filename := os.Args[1]
+	table := dbOpen(filename)
+
 	scanner := bufio.NewScanner(os.Stdin)
 	for {
 		printPrompt()
@@ -217,7 +342,7 @@ func main() {
 		}
 
 		if input[0] == '.' {
-			switch doMetaCommand(input) {
+			switch table.doMetaCommand(input) {
 			case META_COMMAND_SUCCESS:
 				continue
 			case META_COMMAND_UNRECOGNIZED_COMMAND:

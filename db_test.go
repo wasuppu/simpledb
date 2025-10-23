@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 	"io"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"reflect"
@@ -11,11 +12,19 @@ import (
 	"testing"
 )
 
+var testdb = "test.db"
+
+func removeDbFile() {
+	if _, err := os.Stat(testdb); !os.IsNotExist(err) {
+		os.Remove(testdb)
+	}
+}
+
 func runScript(commands []string) []string {
 	_, fileName, _, _ := runtime.Caller(0)
 	dirpath := filepath.Dir(fileName)
 
-	cmd := exec.Command("go", "run", dirpath)
+	cmd := exec.Command("go", "run", dirpath, testdb)
 	stdin, _ := cmd.StdinPipe()
 	defer stdin.Close()
 
@@ -29,7 +38,10 @@ func runScript(commands []string) []string {
 }
 
 func TestDB(t *testing.T) {
+	defer os.Remove(testdb)
+
 	t.Run("inserts and retrieves a row", func(t *testing.T) {
+		removeDbFile()
 		result := runScript([]string{
 			"insert 1 user1 person1@example.com",
 			"select",
@@ -47,6 +59,7 @@ func TestDB(t *testing.T) {
 	})
 
 	t.Run("prints error message when table is full", func(t *testing.T) {
+		removeDbFile()
 		var script []string
 		for i := 0; i <= int(TABLE_MAX_ROWS); i++ {
 			script = append(script, fmt.Sprintf("insert %d user%d person%d@example.com", i, i, i))
@@ -59,6 +72,7 @@ func TestDB(t *testing.T) {
 	})
 
 	t.Run("allows inserting strings that are the maximum length", func(t *testing.T) {
+		removeDbFile()
 		longUsername := strings.Repeat("a", COLUMN_USERNAME_SIZE)
 		longEmail := strings.Repeat("a", COLUMN_EMAIL_SIZE)
 		script := []string{
@@ -79,6 +93,7 @@ func TestDB(t *testing.T) {
 	})
 
 	t.Run("prints error message if strings are too long", func(t *testing.T) {
+		removeDbFile()
 		longUsername := strings.Repeat("a", COLUMN_USERNAME_SIZE+1)
 		longEmail := strings.Repeat("a", COLUMN_EMAIL_SIZE+1)
 		script := []string{
@@ -98,6 +113,7 @@ func TestDB(t *testing.T) {
 	})
 
 	t.Run("prints an error message if id is negative", func(t *testing.T) {
+		removeDbFile()
 		script := []string{
 			"insert -1 cstack foo@bar.com",
 			"select",
@@ -110,6 +126,35 @@ func TestDB(t *testing.T) {
 			"db > ",
 		}
 		if !reflect.DeepEqual(result, expect) {
+			t.FailNow()
+		}
+	})
+
+	t.Run("keeps data after closing connection", func(t *testing.T) {
+		removeDbFile()
+		result1 := runScript([]string{
+			"insert 1 user1 person1@example.com",
+			".exit",
+		})
+		expect1 := []string{
+			"db > Executed.",
+			"db > ",
+		}
+		if !reflect.DeepEqual(result1, expect1) {
+			t.FailNow()
+		}
+
+		result2 := runScript([]string{
+			"select",
+			".exit",
+		})
+
+		expect2 := []string{
+			"db > (1, user1, person1@example.com)",
+			"Executed.",
+			"db > ",
+		}
+		if !reflect.DeepEqual(result2, expect2) {
 			t.FailNow()
 		}
 	})
