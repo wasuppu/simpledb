@@ -5,9 +5,17 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"unsafe"
 )
 
 const PROMPT = "db > "
+
+type ExecuteResult int
+
+const (
+	EXECUTE_SUCCESS ExecuteResult = iota
+	EXECUTE_TABLE_FULL
+)
 
 type MetaCommandResult int
 
@@ -20,6 +28,7 @@ type PrepareResult int
 
 const (
 	PREPARE_SUCCESS PrepareResult = iota
+	PREPARE_SYNTAX_ERROR
 	PREPARE_UNRECOGNIZED_STATEMENT
 )
 
@@ -30,32 +39,122 @@ const (
 	STATEMENT_SELECT
 )
 
-type Statement struct {
-	typ StatementType
+const (
+	COLUMN_USERNAME_SIZE = 32
+	COLUMN_EMAIL_SIZE    = 255
+)
+
+const (
+	ID_SIZE         = unsafe.Sizeof(Row{}.id)
+	USERNAME_SIZE   = unsafe.Sizeof(Row{}.username)
+	EMAIL_SIZE      = unsafe.Sizeof(Row{}.email)
+	ID_OFFSET       = unsafe.Offsetof(Row{}.id)
+	USERNAME_OFFSET = unsafe.Offsetof(Row{}.username)
+	EMAIL_OFFSET    = unsafe.Offsetof(Row{}.email)
+	ROW_SIZE        = unsafe.Sizeof(Row{})
+)
+
+const (
+	PAGE_SIZE       = 4096
+	TABLE_MAX_PAGES = 100
+	ROWS_PER_PAGE   = PAGE_SIZE / ROW_SIZE
+	TABLE_MAX_ROWS  = ROWS_PER_PAGE * TABLE_MAX_PAGES
+)
+
+type Row struct {
+	id       uint32
+	username [COLUMN_USERNAME_SIZE]byte
+	email    [COLUMN_EMAIL_SIZE]byte
 }
 
-func prepareStatement(input string) (PrepareResult, *Statement) {
-	statement := Statement{}
+func (row *Row) serialize(destination unsafe.Pointer) {
+	copy(((*[ROW_SIZE]byte)(destination))[:],
+		((*[ROW_SIZE]byte)(unsafe.Pointer(row)))[:])
+}
+
+func (row *Row) deserialize(source unsafe.Pointer) {
+	copy(((*[ROW_SIZE]byte)(unsafe.Pointer(row)))[:],
+		((*[ROW_SIZE]byte)(source))[:])
+}
+
+func (row Row) String() string {
+	return fmt.Sprintf("(%d, %s, %s)", row.id, string(row.username[:]), string(row.email[:]))
+}
+
+type Statement struct {
+	typ StatementType
+	row Row // only used by insert statement
+}
+
+func (statement *Statement) prepare(input string) PrepareResult {
 	if strings.HasPrefix(input, "insert") {
 		statement.typ = STATEMENT_INSERT
-		return PREPARE_SUCCESS, &statement
+		var username, email string
+		assigned, err := fmt.Sscanf(input, "insert %d %s %s", &statement.row.id, &username, &email)
+		if assigned < 3 || err != nil {
+			return PREPARE_SYNTAX_ERROR
+		}
+
+		copy(statement.row.username[:], []byte(username))
+		copy(statement.row.email[:], []byte(email))
+
+		return PREPARE_SUCCESS
 	}
 
 	if strings.HasPrefix(input, "select") {
 		statement.typ = STATEMENT_SELECT
-		return PREPARE_SUCCESS, &statement
+		return PREPARE_SUCCESS
 	}
 
-	return PREPARE_UNRECOGNIZED_STATEMENT, nil
+	return PREPARE_UNRECOGNIZED_STATEMENT
 }
 
-func executeStatement(statement *Statement) {
+type Table struct {
+	numRows uint32
+	pages   [TABLE_MAX_PAGES]unsafe.Pointer
+}
+
+func (table *Table) rowSlot(rowNum uint32) unsafe.Pointer {
+	pageNum := rowNum / uint32(ROWS_PER_PAGE)
+	page := table.pages[pageNum]
+	if page == nil {
+		bytes := make([]byte, PAGE_SIZE)
+		page = unsafe.Pointer(&bytes[0])
+		table.pages[pageNum] = page
+	}
+	rowoffset := rowNum % uint32(ROWS_PER_PAGE)
+	byteoffset := rowoffset * uint32(ROW_SIZE)
+	return unsafe.Pointer(uintptr(page) + uintptr(byteoffset))
+}
+
+func (table *Table) execute(statement *Statement) ExecuteResult {
 	switch statement.typ {
 	case STATEMENT_INSERT:
-		fmt.Println("This is where we would do an insert.")
+		return table.executeInsert(statement)
 	case STATEMENT_SELECT:
-		fmt.Println("This is where we would do a select.")
+		return table.executeSelect()
 	}
+	panic("Error: unrecognized statement.")
+}
+
+func (table *Table) executeInsert(statement *Statement) ExecuteResult {
+	if table.numRows >= uint32(TABLE_MAX_ROWS) {
+		return EXECUTE_TABLE_FULL
+	}
+
+	statement.row.serialize(table.rowSlot(table.numRows))
+	table.numRows++
+
+	return EXECUTE_SUCCESS
+}
+
+func (table *Table) executeSelect() ExecuteResult {
+	var row Row
+	for i := uint32(0); i < table.numRows; i++ {
+		row.deserialize(table.rowSlot(i))
+		fmt.Println(row)
+	}
+	return EXECUTE_SUCCESS
 }
 
 func doMetaCommand(input string) MetaCommandResult {
@@ -70,21 +169,18 @@ func printPrompt() {
 }
 
 func main() {
+	table := new(Table)
 	scanner := bufio.NewScanner(os.Stdin)
-
 	for {
 		printPrompt()
-		scanned := scanner.Scan()
-
-		if !scanned {
-			return
-		}
-
-		input := scanner.Text()
-
-		if len(input) <= 0 {
+		if !scanner.Scan() {
 			fmt.Println("Error reading input")
 			os.Exit(1)
+		}
+
+		input := strings.TrimSpace(scanner.Text())
+		if input == "" {
+			continue
 		}
 
 		if input[0] == '.' {
@@ -96,14 +192,46 @@ func main() {
 				continue
 			}
 		}
-		prepareResult, statement := prepareStatement(input)
+
+		statement := new(Statement)
+		prepareResult := statement.prepare(input)
 		switch prepareResult {
 		case PREPARE_SUCCESS:
+		case PREPARE_SYNTAX_ERROR:
+			fmt.Println("Syntax error. Could not parse statement.")
+			continue
 		case PREPARE_UNRECOGNIZED_STATEMENT:
 			fmt.Printf("Unrecognized keyword at start of '%s'.\n", input)
 			continue
 		}
-		executeStatement(statement)
-		fmt.Println("Executed.")
+
+		switch table.execute(statement) {
+		case EXECUTE_SUCCESS:
+			fmt.Println("Executed.")
+		case EXECUTE_TABLE_FULL:
+			fmt.Println("Error: Table full.")
+		}
 	}
 }
+
+// func directlyExec() {
+// 	// fmt.Println(table)
+
+// 	statement := Statement{}
+// 	statement.prepare("insert 1 cstack foo@bar.com")
+// 	fmt.Println(statement.row)
+// 	table := new(Table)
+// 	row := Row{}
+// 	rp := table.rowSlot(table.numRows)
+// 	row.deserialize(rp)
+// 	fmt.Println(row)
+// 	// fmt.Println(table)
+// 	statement.row.serialize(rp)
+// 	row.deserialize(rp)
+// 	fmt.Println(row)
+// 	fmt.Println(table)
+
+// 	fmt.Println(rp)
+
+// 	table.rowSlot()
+// }
