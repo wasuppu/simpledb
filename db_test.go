@@ -61,14 +61,22 @@ func TestDB(t *testing.T) {
 	t.Run("prints error message when table is full", func(t *testing.T) {
 		removeDbFile()
 		var script []string
-		for i := 0; i <= int(LEAF_NODE_MAX_CELLS); i++ {
+		for i := 1; i <= 1401; i++ {
 			script = append(script, fmt.Sprintf("insert %d user%d person%d@example.com", i, i, i))
 		}
 		script = append(script, ".exit")
 		result := runScript(script)
-		if result[len(script)-2] != "db > Error: Table full." {
+		expect := []string{
+			"db > Executed.",
+			"db > Need to implement searching an internal node",
+			"exit status 1",
+			"",
+		}
+
+		if !reflect.DeepEqual(result[len(result)-4:], expect) {
 			t.FailNow()
 		}
+		t.Logf("the capacity of table is %d\b", len(result)-3)
 	})
 
 	t.Run("allows inserting strings that are the maximum length", func(t *testing.T) {
@@ -176,13 +184,55 @@ func TestDB(t *testing.T) {
 			"db > Executed.",
 			"db > Executed.",
 			"db > Tree:",
-			"leaf (size 3)",
-			"  - 0 : 1",
-			"  - 1 : 2",
-			"  - 2 : 3",
+			"- leaf (size 3)",
+			"  - 1",
+			"  - 2",
+			"  - 3",
 			"db > ",
 		}
 		if !reflect.DeepEqual(result, expect) {
+			t.FailNow()
+		}
+	})
+
+	t.Run("allows printing out the structure of a 3-leaf-node btree", func(t *testing.T) {
+		removeDbFile()
+		var script []string
+		for i := 1; i <= 14; i++ {
+			script = append(script, fmt.Sprintf("insert %d user%d person%d@example.com", i, i, i))
+		}
+
+		script = append(script, []string{
+			".btree",
+			fmt.Sprintf("insert %d user%d person%d@example.com", 15, 15, 15),
+			".exit",
+		}...)
+		result := runScript(script)
+		expect := []string{
+			"db > Tree:",
+			"- internal (size 1)",
+			"  - leaf (size 7)",
+			"    - 1",
+			"    - 2",
+			"    - 3",
+			"    - 4",
+			"    - 5",
+			"    - 6",
+			"    - 7",
+			"  - key 7",
+			"  - leaf (size 7)",
+			"    - 8",
+			"    - 9",
+			"    - 10",
+			"    - 11",
+			"    - 12",
+			"    - 13",
+			"    - 14",
+			"db > Need to implement searching an internal node",
+			"exit status 1",
+			"",
+		}
+		if !reflect.DeepEqual(result[14:], expect) {
 			t.FailNow()
 		}
 	})

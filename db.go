@@ -85,6 +85,26 @@ const (
 	COMMON_NODE_HEADER_SIZE = NODE_TYPE_SIZE + IS_ROOT_SIZE + PARENT_POINTER_SIZE
 )
 
+/*
+ * Internal Node Header Layout
+ */
+const (
+	INTERNAL_NODE_NUM_KEYS_SIZE      = unsafe.Sizeof(uint32(0))
+	INTERNAL_NODE_NUM_KEYS_OFFSET    = COMMON_NODE_HEADER_SIZE
+	INTERNAL_NODE_RIGHT_CHILD_SIZE   = unsafe.Sizeof(uint32(0))
+	INTERNAL_NODE_RIGHT_CHILD_OFFSET = INTERNAL_NODE_NUM_KEYS_OFFSET + INTERNAL_NODE_NUM_KEYS_SIZE
+	INTERNAL_NODE_HEADER_SIZE        = COMMON_NODE_HEADER_SIZE + INTERNAL_NODE_NUM_KEYS_SIZE + INTERNAL_NODE_RIGHT_CHILD_SIZE
+)
+
+/*
+ * Internal Node Body Layout
+ */
+const (
+	INTERNAL_NODE_KEY_SIZE   = unsafe.Sizeof(uint32(0))
+	INTERNAL_NODE_CHILD_SIZE = unsafe.Sizeof(uint32(0))
+	INTERNAL_NODE_CELL_SIZE  = INTERNAL_NODE_CHILD_SIZE + INTERNAL_NODE_KEY_SIZE
+)
+
 /* Leaf Node Header Layout */
 const (
 	LEAF_NODE_NUM_CELLS_SIZE   = unsafe.Sizeof(uint32(0))
@@ -94,13 +114,15 @@ const (
 
 /* Leaf Node Body Layout */
 const (
-	LEAF_NODE_KEY_SIZE        = unsafe.Sizeof(uint32(0))
-	LEAF_NODE_KEY_OFFSET      = 0
-	LEAF_NODE_VALUE_SIZE      = ROW_SIZE
-	LEAF_NODE_VALUE_OFFSET    = LEAF_NODE_KEY_OFFSET + LEAF_NODE_KEY_SIZE
-	LEAF_NODE_CELL_SIZE       = LEAF_NODE_KEY_SIZE + LEAF_NODE_VALUE_SIZE
-	LEAF_NODE_SPACE_FOR_CELLS = PAGE_SIZE - LEAF_NODE_HEADER_SIZE
-	LEAF_NODE_MAX_CELLS       = LEAF_NODE_SPACE_FOR_CELLS / LEAF_NODE_CELL_SIZE
+	LEAF_NODE_KEY_SIZE          = unsafe.Sizeof(uint32(0))
+	LEAF_NODE_KEY_OFFSET        = 0
+	LEAF_NODE_VALUE_SIZE        = ROW_SIZE
+	LEAF_NODE_VALUE_OFFSET      = LEAF_NODE_KEY_OFFSET + LEAF_NODE_KEY_SIZE
+	LEAF_NODE_CELL_SIZE         = LEAF_NODE_KEY_SIZE + LEAF_NODE_VALUE_SIZE
+	LEAF_NODE_SPACE_FOR_CELLS   = PAGE_SIZE - LEAF_NODE_HEADER_SIZE
+	LEAF_NODE_MAX_CELLS         = LEAF_NODE_SPACE_FOR_CELLS / LEAF_NODE_CELL_SIZE
+	LEAF_NODE_RIGHT_SPLIT_COUNT = (LEAF_NODE_MAX_CELLS + 1) / 2
+	LEAF_NODE_LEFT_SPLIT_COUNT  = (LEAF_NODE_MAX_CELLS + 1) - LEAF_NODE_RIGHT_SPLIT_COUNT
 )
 
 type Row struct {
@@ -250,6 +272,10 @@ func (pager *Pager) getPage(pageNum uint32) unsafe.Pointer {
 	return pager.pages[pageNum]
 }
 
+func (pager *Pager) getUnusedPageNum() uint32 {
+	return pager.numPages
+}
+
 func (pager *Pager) flush(pageNum int) {
 	if pager.pages[pageNum] == nil {
 		fmt.Println("Tried to flush null page.")
@@ -271,6 +297,37 @@ func (pager *Pager) flush(pageNum int) {
 	}
 }
 
+func (pager *Pager) printTree(pageNum uint32, indentationLevel int) {
+	indent := func(level int) {
+		for i := 0; i < level; i++ {
+			fmt.Print("  ")
+		}
+	}
+	node := LeafNode{pager.getPage(pageNum)}
+	switch node.getNodeType() {
+	case NODE_LEAF:
+		numKeys := node.getNumCells()
+		indent(indentationLevel)
+		fmt.Printf("- leaf (size %d)\n", numKeys)
+		for i := uint32(0); i < numKeys; i++ {
+			indent(indentationLevel + 1)
+			fmt.Printf("- %d\n", node.getKey(i))
+		}
+	case NODE_INTERNAL:
+		numKeys := node.getInternalNodeNumKeys()
+		indent(indentationLevel)
+		fmt.Printf("- internal (size %d)\n", numKeys)
+		for i := range numKeys {
+			child := node.getInternalNodeChild(i)
+			pager.printTree(child, indentationLevel+1)
+			indent(indentationLevel + 1)
+			fmt.Printf("- key %d\n", node.getInternalNodeKey(i))
+		}
+		child := node.getInternalNodeRightChild()
+		pager.printTree(child, indentationLevel+1)
+	}
+}
+
 type Table struct {
 	pager       *Pager
 	rootPageNum uint32
@@ -289,10 +346,6 @@ func (table *Table) execute(statement *Statement) ExecuteResult {
 func (table *Table) executeInsert(statement *Statement) ExecuteResult {
 	node := LeafNode{table.pager.getPage(table.rootPageNum)}
 	numCells := node.getNumCells()
-
-	if numCells >= uint32(LEAF_NODE_MAX_CELLS) {
-		return EXECUTE_TABLE_FULL
-	}
 
 	row := &statement.row
 	keyToInsert := row.id
@@ -328,7 +381,7 @@ func (table *Table) doMetaCommand(input string) MetaCommandResult {
 		os.Exit(0)
 	} else if strings.Compare(input, ".btree") == 0 {
 		fmt.Println("Tree:")
-		fmt.Print(LeafNode{table.pager.getPage(0)})
+		table.pager.printTree(0, 0)
 		return META_COMMAND_SUCCESS
 	} else if strings.Compare(input, ".constants") == 0 {
 		fmt.Println("Constants:")
@@ -398,6 +451,32 @@ func (table *Table) findLeafNode(pageNum, key uint32) *Cursor {
 	return cursor
 }
 
+func (table *Table) createNewRoot(rightChildPageNum uint32) {
+	/*
+		Handle splitting the root.
+		Old root copied to new page, becomes left child.
+		Address of right child passed in.
+		Re-initialize root page to contain the new root node.
+		New root node points to two children.
+	*/
+	root := LeafNode{table.pager.getPage(table.rootPageNum)}
+	leftChildPageNum := table.pager.getUnusedPageNum()
+	leftChild := LeafNode{table.pager.getPage(leftChildPageNum)}
+
+	/* Left child has data copied from old root */
+	copy((*[PAGE_SIZE]byte)(leftChild.pointer)[:], (*[PAGE_SIZE]byte)(root.pointer)[:])
+	leftChild.setNodeRoot(false)
+
+	/* Root node is a new internal node with one key and two children */
+	root.initializeInternalNode()
+	root.setNodeRoot(true)
+	root.setInternalNodeNumKeys(1)
+	root.setInternalNodeChild(0, leftChildPageNum)
+	leftChildMaxKey := leftChild.getNodeMaxKey()
+	root.setInternalNodeKey(0, leftChildMaxKey)
+	root.setInternalNodeRightChild(rightChildPageNum)
+}
+
 func (table *Table) close() {
 	pager := table.pager
 
@@ -437,6 +516,7 @@ func dbOpen(filename string) *Table {
 		// New database file. Initialize page 0 as leaf node.
 		rootNode := LeafNode{pager.getPage(0)}
 		rootNode.initialize()
+		rootNode.setNodeRoot(true)
 	}
 
 	return table
@@ -472,8 +552,8 @@ func (cursor *Cursor) insertLeafNode(key uint32, value *Row) {
 
 	if numCells >= uint32(LEAF_NODE_MAX_CELLS) {
 		// Node full
-		fmt.Println("Need to implement splitting a leaf node.")
-		os.Exit(1)
+		cursor.splitAndInsertLeafNode(value)
+		return
 	}
 
 	if cursor.cellNum < numCells {
@@ -489,11 +569,61 @@ func (cursor *Cursor) insertLeafNode(key uint32, value *Row) {
 	value.serialize(node.value(cursor.cellNum))
 }
 
+func (cursor *Cursor) splitAndInsertLeafNode(value *Row) {
+	/*
+		Create a new node and move half the cells over.
+		Insert the new value in one of the two nodes.
+		Update parent or create a new parent.
+	*/
+	oldNode := LeafNode{cursor.table.pager.getPage(cursor.pageNum)}
+	newPageNum := cursor.table.pager.getUnusedPageNum()
+	newNode := LeafNode{cursor.table.pager.getPage(newPageNum)}
+	newNode.initialize()
+
+	/*
+		All existing keys plus new key should be divided
+		evenly between old (left) and new (right) nodes.
+		Starting from the right, move each key to correct position.
+	*/
+	for idx := int32(LEAF_NODE_MAX_CELLS); idx >= 0; idx-- {
+		i := uint32(idx)
+		var destinationNode LeafNode
+		if i >= uint32(LEAF_NODE_LEFT_SPLIT_COUNT) {
+			destinationNode = newNode
+		} else {
+			destinationNode = oldNode
+		}
+		indexWithinNode := i % uint32(LEAF_NODE_LEFT_SPLIT_COUNT)
+		destination := destinationNode.cell(indexWithinNode)
+
+		if i == cursor.cellNum {
+			value.serialize(destination)
+		} else if i > cursor.cellNum {
+			copy(((*[LEAF_NODE_CELL_SIZE]byte)(destination))[:],
+				((*[LEAF_NODE_CELL_SIZE]byte)(oldNode.cell(i - 1)))[:])
+		} else {
+			copy(((*[LEAF_NODE_CELL_SIZE]byte)(destination))[:],
+				((*[LEAF_NODE_CELL_SIZE]byte)(oldNode.cell(i)))[:])
+		}
+	}
+
+	/* Update cell count on both leaf nodes */
+	oldNode.setNumCells(uint32(LEAF_NODE_LEFT_SPLIT_COUNT))
+	newNode.setNumCells(uint32(LEAF_NODE_RIGHT_SPLIT_COUNT))
+
+	if oldNode.isNodeRoot() {
+		cursor.table.createNewRoot(newPageNum)
+	} else {
+		fmt.Println("Need to implement updating parent after split")
+		os.Exit(1)
+	}
+}
+
 type LeafNode struct {
 	pointer unsafe.Pointer
 }
 
-// change return type from uint32 to unsafe.Pointer
+// chang return type from uint32 to unsafe.Pointer
 // possible misuse of unsafe.Pointer: Conversion of a uintptr back to Pointer is not valid in general.
 func (node LeafNode) numCells() unsafe.Pointer {
 	return unsafe.Pointer(uintptr(node.pointer) + LEAF_NODE_NUM_CELLS_OFFSET)
@@ -511,20 +641,74 @@ func (node LeafNode) value(cellNum uint32) unsafe.Pointer {
 	return unsafe.Pointer(uintptr(node.cell(cellNum)) + LEAF_NODE_KEY_SIZE)
 }
 
+func (node LeafNode) internalNodeNumKeys() unsafe.Pointer {
+	return unsafe.Pointer(uintptr(node.pointer) + INTERNAL_NODE_NUM_KEYS_OFFSET)
+}
+
+func (node LeafNode) internalNodeRightChild() unsafe.Pointer {
+	return unsafe.Pointer(uintptr(node.pointer) + INTERNAL_NODE_RIGHT_CHILD_OFFSET)
+}
+
+func (node LeafNode) internalNodeCell(cellNum uint32) unsafe.Pointer {
+	return unsafe.Pointer(uintptr(node.pointer) + INTERNAL_NODE_HEADER_SIZE + uintptr(cellNum)*INTERNAL_NODE_CELL_SIZE)
+}
+
+func (node LeafNode) internalNodeChild(childNum uint32) unsafe.Pointer {
+	numKeys := node.getInternalNodeNumKeys()
+	if childNum > numKeys {
+		fmt.Printf("Tried to access child_num %d > num_keys %d\n", childNum, numKeys)
+		os.Exit(1)
+		return nil
+	} else if childNum == numKeys {
+		return node.internalNodeRightChild()
+	} else {
+		return node.internalNodeCell(childNum)
+	}
+}
+
+func (node LeafNode) internalNodeKey(keyNum uint32) unsafe.Pointer {
+	return unsafe.Pointer(uintptr(node.internalNodeCell(keyNum)) + INTERNAL_NODE_CHILD_SIZE)
+}
+
 func (node LeafNode) initialize() {
 	node.setNodeType(NODE_LEAF)
+	node.setNodeRoot(false)
 	node.setNumCells(0)
 }
 
-func (node LeafNode) String() string {
-	str := ""
-	numCells := node.getNumCells()
-	str += fmt.Sprintf("leaf (size %d)\n", numCells)
-	for i := range numCells {
-		key := node.getKey(i)
-		str += fmt.Sprintf("  - %d : %d\n", i, key)
+func (node LeafNode) initializeInternalNode() {
+	node.setNodeType(NODE_INTERNAL)
+	node.setNodeRoot(false)
+	node.setInternalNodeNumKeys(0)
+}
+
+func (node LeafNode) getNodeMaxKey() uint32 {
+	switch node.getNodeType() {
+	case NODE_INTERNAL:
+		return node.getInternalNodeKey(node.getInternalNodeNumKeys() - 1)
+	case NODE_LEAF:
+		return node.getKey(node.getNumCells() - 1)
 	}
-	return str
+	panic("Error: unrecognized node type.")
+}
+
+func (node LeafNode) isNodeRoot() bool {
+	value := node.getNodeValue(IS_ROOT_SIZE, IS_ROOT_OFFSET)
+	if value != 0 {
+		return true
+	} else {
+		return false
+	}
+}
+
+func (node LeafNode) setNodeRoot(isRoot bool) {
+	var isRootValue uint32
+	if isRoot {
+		isRootValue = 1
+	} else {
+		isRootValue = 0
+	}
+	node.setNodeValue(IS_ROOT_SIZE, IS_ROOT_OFFSET, isRootValue)
 }
 
 func (node LeafNode) getNumCells() uint32 {
@@ -536,8 +720,7 @@ func (node LeafNode) setNumCells(val uint32) {
 }
 
 func (node LeafNode) getKey(cellNum uint32) uint32 {
-	pointer := node.key(cellNum)
-	return byteOrder.Uint32(((*[LEAF_NODE_KEY_SIZE]byte)(pointer))[:])
+	return byteOrder.Uint32(((*[LEAF_NODE_KEY_SIZE]byte)(node.key(cellNum)))[:])
 }
 
 func (node LeafNode) setKey(cellNum uint32, val uint32) {
@@ -550,6 +733,38 @@ func (node LeafNode) getNodeType() NodeType {
 
 func (node LeafNode) setNodeType(typ NodeType) {
 	node.setNodeValue(NODE_TYPE_SIZE, NODE_TYPE_OFFSET, uint32(typ))
+}
+
+func (node LeafNode) getInternalNodeNumKeys() uint32 {
+	return byteOrder.Uint32(((*[INTERNAL_NODE_NUM_KEYS_SIZE]byte)(node.internalNodeNumKeys()))[:])
+}
+
+func (node LeafNode) setInternalNodeNumKeys(val uint32) {
+	byteOrder.PutUint32(((*[INTERNAL_NODE_NUM_KEYS_SIZE]byte)(node.internalNodeNumKeys()))[:], val)
+}
+
+func (node LeafNode) getInternalNodeRightChild() uint32 {
+	return byteOrder.Uint32(((*[INTERNAL_NODE_RIGHT_CHILD_SIZE]byte)(node.internalNodeRightChild()))[:])
+}
+
+func (node LeafNode) setInternalNodeRightChild(val uint32) {
+	byteOrder.PutUint32(((*[INTERNAL_NODE_RIGHT_CHILD_SIZE]byte)(node.internalNodeRightChild()))[:], val)
+}
+
+func (node LeafNode) getInternalNodeChild(childNum uint32) uint32 {
+	return byteOrder.Uint32(((*[INTERNAL_NODE_CHILD_SIZE]byte)(node.internalNodeChild(childNum)))[:])
+}
+
+func (node LeafNode) setInternalNodeChild(childNum, val uint32) {
+	byteOrder.PutUint32(((*[INTERNAL_NODE_CHILD_SIZE]byte)(node.internalNodeChild(childNum)))[:], val)
+}
+
+func (node LeafNode) getInternalNodeKey(keyNum uint32) uint32 {
+	return byteOrder.Uint32(((*[INTERNAL_NODE_KEY_SIZE]byte)(node.internalNodeKey(keyNum)))[:])
+}
+
+func (node LeafNode) setInternalNodeKey(keyNum, val uint32) {
+	byteOrder.PutUint32(((*[INTERNAL_NODE_KEY_SIZE]byte)(node.internalNodeKey(keyNum)))[:], val)
 }
 
 // generic methods, each node will correspond to one page
