@@ -173,14 +173,14 @@ func (pager *Pager) getPage(pageNum uint32) unsafe.Pointer {
 		// Cache miss. Allocate memory and load from file.
 		bytes := make([]byte, PAGE_SIZE)
 		page := unsafe.Pointer(&bytes[0])
-		numpages := pager.fileLength / PAGE_SIZE
+		numPages := pager.fileLength / PAGE_SIZE
 
 		// We might save a partial page at the end of the file
 		if pager.fileLength%PAGE_SIZE != 0 {
-			numpages += 1
+			numPages += 1
 		}
 
-		if pageNum < uint32(numpages) {
+		if pageNum < uint32(numPages) {
 			pager.file.Seek(int64(pageNum*PAGE_SIZE), io.SeekStart)
 			t := make([]byte, PAGE_SIZE)
 			_, err := pager.file.Read(t)
@@ -203,7 +203,7 @@ func (pager *Pager) flush(pageNum int, size int) {
 		os.Exit(1)
 	}
 
-	_, err := pager.file.Seek(int64(pageNum*PAGE_SIZE), io.SeekStart)
+	_, err := pager.file.Seek(int64(pageNum*size), io.SeekStart)
 	if err != nil {
 		fmt.Printf("Error seeking: %s\n", err)
 		os.Exit(1)
@@ -219,17 +219,8 @@ func (pager *Pager) flush(pageNum int, size int) {
 }
 
 type Table struct {
-	numRows uint32
 	pager   *Pager
-}
-
-func (table *Table) rowSlot(rowNum uint32) unsafe.Pointer {
-	pageNum := rowNum / uint32(ROWS_PER_PAGE)
-	page := table.pager.getPage(pageNum)
-
-	rowoffset := rowNum % uint32(ROWS_PER_PAGE)
-	byteoffset := rowoffset * uint32(ROW_SIZE)
-	return unsafe.Pointer(uintptr(page) + uintptr(byteoffset))
+	numRows uint32
 }
 
 func (table *Table) execute(statement *Statement) ExecuteResult {
@@ -247,18 +238,23 @@ func (table *Table) executeInsert(statement *Statement) ExecuteResult {
 		return EXECUTE_TABLE_FULL
 	}
 
-	statement.row.serialize(table.rowSlot(table.numRows))
-	table.numRows++
+	cursor := table.end()
 
+	statement.row.serialize(cursor.value())
+	table.numRows++
+	cursor = nil
 	return EXECUTE_SUCCESS
 }
 
 func (table *Table) executeSelect() ExecuteResult {
 	var row Row
-	for i := uint32(0); i < table.numRows; i++ {
-		row.deserialize(table.rowSlot(i))
+	cursor := table.start()
+	for !cursor.endOfTable {
+		row.deserialize(cursor.value())
 		fmt.Println(row)
+		cursor.advance()
 	}
+	cursor = nil
 	return EXECUTE_SUCCESS
 }
 
@@ -268,6 +264,22 @@ func (table *Table) doMetaCommand(input string) MetaCommandResult {
 		os.Exit(0)
 	}
 	return META_COMMAND_UNRECOGNIZED_COMMAND
+}
+
+func (table *Table) start() *Cursor {
+	cursor := new(Cursor)
+	cursor.table = table
+	cursor.rowNum = 0
+	cursor.endOfTable = (table.numRows == 0)
+	return cursor
+}
+
+func (table *Table) end() *Cursor {
+	cursor := new(Cursor)
+	cursor.table = table
+	cursor.rowNum = table.numRows
+	cursor.endOfTable = true
+	return cursor
 }
 
 func (table *Table) close() {
@@ -314,6 +326,29 @@ func dbOpen(filename string) *Table {
 	numRows := pager.fileLength / int64(ROW_SIZE)
 
 	return &Table{pager: pager, numRows: uint32(numRows)}
+}
+
+type Cursor struct {
+	table      *Table
+	rowNum     uint32
+	endOfTable bool // Indicates a position one past the last element
+}
+
+func (cursor *Cursor) value() unsafe.Pointer {
+	rowNum := cursor.rowNum
+	pageNum := rowNum / uint32(ROWS_PER_PAGE)
+	page := cursor.table.pager.getPage(pageNum)
+
+	rowoffset := rowNum % uint32(ROWS_PER_PAGE)
+	byteoffset := rowoffset * uint32(ROW_SIZE)
+	return unsafe.Pointer(uintptr(page) + uintptr(byteoffset))
+}
+
+func (cursor *Cursor) advance() {
+	cursor.rowNum += 1
+	if cursor.rowNum >= cursor.table.numRows {
+		cursor.endOfTable = true
+	}
 }
 
 func printPrompt() {
