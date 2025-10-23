@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"strconv"
 	"strings"
@@ -64,8 +65,10 @@ const (
 
 const (
 	PAGE_SIZE       = 4096
-	TABLE_MAX_PAGES = 100
+	TABLE_MAX_PAGES = 400
 )
+
+const INVALID_PAGE_NUM = math.MaxUint32
 
 type NodeType int
 
@@ -280,6 +283,14 @@ func (pager *Pager) getUnusedPageNum() uint32 {
 	return pager.numPages
 }
 
+func (pager *Pager) getNodeMaxKey(node LeafNode) uint32 {
+	if node.getNodeType() == NODE_LEAF {
+		return node.getKey(node.getNumCells() - 1)
+	}
+	rightChild := LeafNode{pager.getPage(node.getInternalNodeRightChild())}
+	return rightChild.getNodeMaxKey()
+}
+
 func (pager *Pager) flush(pageNum int) {
 	if pager.pages[pageNum] == nil {
 		fmt.Println("Tried to flush null page.")
@@ -321,14 +332,16 @@ func (pager *Pager) printTree(pageNum uint32, indentationLevel int) {
 		numKeys := node.getInternalNodeNumKeys()
 		indent(indentationLevel)
 		fmt.Printf("- internal (size %d)\n", numKeys)
-		for i := range numKeys {
-			child := node.getInternalNodeChild(i)
+		if numKeys > 0 {
+			for i := range numKeys {
+				child := node.getInternalNodeChild(i)
+				pager.printTree(child, indentationLevel+1)
+				indent(indentationLevel + 1)
+				fmt.Printf("- key %d\n", node.getInternalNodeKey(i))
+			}
+			child := node.getInternalNodeRightChild()
 			pager.printTree(child, indentationLevel+1)
-			indent(indentationLevel + 1)
-			fmt.Printf("- key %d\n", node.getInternalNodeKey(i))
 		}
-		child := node.getInternalNodeRightChild()
-		pager.printTree(child, indentationLevel+1)
 	}
 }
 
@@ -474,22 +487,37 @@ func (table *Table) createNewRoot(rightChildPageNum uint32) {
 		New root node points to two children.
 	*/
 	root := LeafNode{table.pager.getPage(table.rootPageNum)}
+	rightChild := LeafNode{table.pager.getPage(rightChildPageNum)}
 	leftChildPageNum := table.pager.getUnusedPageNum()
 	leftChild := LeafNode{table.pager.getPage(leftChildPageNum)}
+
+	if root.getNodeType() == NODE_INTERNAL {
+		rightChild.initializeInternalNode()
+		leftChild.initializeInternalNode()
+	}
 
 	/* Left child has data copied from old root */
 	copy((*[PAGE_SIZE]byte)(leftChild.pointer)[:], (*[PAGE_SIZE]byte)(root.pointer)[:])
 	leftChild.setNodeRoot(false)
+
+	if leftChild.getNodeType() == NODE_INTERNAL {
+		var child LeafNode
+		for i := uint32(0); i < leftChild.getInternalNodeNumKeys(); i++ {
+			child = LeafNode{table.pager.getPage(leftChild.getInternalNodeChild(i))}
+			child.setParent(leftChildPageNum)
+		}
+		child = LeafNode{table.pager.getPage(leftChild.getInternalNodeRightChild())}
+		child.setParent(leftChildPageNum)
+	}
 
 	/* Root node is a new internal node with one key and two children */
 	root.initializeInternalNode()
 	root.setNodeRoot(true)
 	root.setInternalNodeNumKeys(1)
 	root.setInternalNodeChild(0, leftChildPageNum)
-	leftChildMaxKey := leftChild.getNodeMaxKey()
+	leftChildMaxKey := table.pager.getNodeMaxKey(leftChild)
 	root.setInternalNodeKey(0, leftChildMaxKey)
 	root.setInternalNodeRightChild(rightChildPageNum)
-
 }
 
 func (table *Table) insertInternalNode(parentPageNum, childPageNum uint32) {
@@ -498,24 +526,38 @@ func (table *Table) insertInternalNode(parentPageNum, childPageNum uint32) {
 	*/
 	parent := LeafNode{table.pager.getPage(parentPageNum)}
 	child := LeafNode{table.pager.getPage(childPageNum)}
-	childMaxKey := child.getNodeMaxKey()
+	childMaxKey := table.pager.getNodeMaxKey(child)
 	index := parent.findInternalNodeChild(childMaxKey)
 
 	originalNumKeys := parent.getInternalNodeNumKeys()
-	parent.setInternalNodeNumKeys(originalNumKeys + 1)
 
 	if originalNumKeys >= INTERNAL_NODE_MAX_CELLS {
-		fmt.Println("Need to implement splitting internal node")
-		os.Exit(1)
+		table.splitAndInsertInternalNode(parentPageNum, childPageNum)
+		return
 	}
 
 	rightChildPageNum := parent.getInternalNodeRightChild()
-	rightChild := LeafNode{table.pager.getPage(rightChildPageNum)}
+	/*
+		An internal node with a right child of INVALID_PAGE_NUM is empty
+	*/
+	if rightChildPageNum == INVALID_PAGE_NUM {
+		parent.setInternalNodeRightChild(childPageNum)
+		return
+	}
 
-	if childMaxKey > rightChild.getNodeMaxKey() {
+	rightChild := LeafNode{table.pager.getPage(rightChildPageNum)}
+	/*
+		If we are already at the max number of cells for a node, we cannot increment
+		before splitting. Incrementing without inserting a new key/child pair
+		and immediately calling internal_node_split_and_insert has the effect
+		of creating a new key at (max_cells + 1) with an uninitialized value
+	*/
+	parent.setInternalNodeNumKeys(originalNumKeys + 1)
+
+	if childMaxKey > table.pager.getNodeMaxKey(rightChild) {
 		/* Replace right child */
 		parent.setInternalNodeChild(originalNumKeys, rightChildPageNum)
-		parent.setInternalNodeKey(originalNumKeys, rightChild.getNodeMaxKey())
+		parent.setInternalNodeKey(originalNumKeys, table.pager.getNodeMaxKey(rightChild))
 		parent.setInternalNodeRightChild(childPageNum)
 	} else {
 		for i := originalNumKeys; i > index; i-- {
@@ -526,6 +568,100 @@ func (table *Table) insertInternalNode(parentPageNum, childPageNum uint32) {
 		}
 		parent.setInternalNodeChild(index, childPageNum)
 		parent.setInternalNodeKey(index, childMaxKey)
+	}
+}
+
+func (table *Table) splitAndInsertInternalNode(parentPageNum, childPageNum uint32) {
+	oldPageNum := parentPageNum
+	oldNode := LeafNode{table.pager.getPage(parentPageNum)}
+	oldMax := table.pager.getNodeMaxKey(oldNode)
+
+	child := LeafNode{table.pager.getPage(childPageNum)}
+	childMax := table.pager.getNodeMaxKey(child)
+
+	newPageNum := table.pager.getUnusedPageNum()
+	/*
+		Declaring a flag before updating pointers which
+		records whether this operation involves splitting the root -
+		if it does, we will insert our newly created node during
+		the step where the table's new root is created. If it does
+		not, we have to insert the newly created node into its parent
+		after the old node's keys have been transferred over. We are not
+		able to do this if the newly created node's parent is not a newly
+		initialized root node, because in that case its parent may have existing
+		keys aside from our old node which we are splitting. If that is true, we
+		need to find a place for our newly created node in its parent, and we
+		cannot insert it at the correct index if it does not yet have any keys
+	*/
+	splittingRoot := oldNode.isNodeRoot()
+
+	var parent, newNode LeafNode
+	if splittingRoot {
+		table.createNewRoot(newPageNum)
+		parent = LeafNode{table.pager.getPage(table.rootPageNum)}
+		/*
+			If we are splitting the root, we need to update old_node to point
+			to the new root's left child, new_page_num will already point to
+			the new root's right child
+		*/
+		oldPageNum = parent.getInternalNodeChild(0)
+		oldNode = LeafNode{table.pager.getPage(oldPageNum)}
+	} else {
+		parent = LeafNode{table.pager.getPage(oldNode.getParent())}
+		newNode = LeafNode{table.pager.getPage(newPageNum)}
+		newNode.initializeInternalNode()
+	}
+
+	curPageNum := oldNode.getInternalNodeRightChild()
+	cur := LeafNode{table.pager.getPage(curPageNum)}
+
+	/*
+		First put right child into new node and set right child of old node to invalid page number
+	*/
+	table.insertInternalNode(newPageNum, curPageNum)
+	cur.setParent(newPageNum)
+	oldNode.setInternalNodeRightChild(INVALID_PAGE_NUM)
+	/*
+		For each key until you get to the middle key, move the key and the child to the new node
+	*/
+	for i := uint32(INTERNAL_NODE_MAX_CELLS - 1); i > INTERNAL_NODE_MAX_CELLS/2; i-- {
+		curPageNum = oldNode.getInternalNodeChild(i)
+		cur = LeafNode{table.pager.getPage(curPageNum)}
+
+		table.insertInternalNode(newPageNum, curPageNum)
+		cur.setParent(newPageNum)
+
+		oldNode.setInternalNodeNumKeys(oldNode.getInternalNodeNumKeys() - 1)
+	}
+
+	/*
+		Set child before middle key, which is now the highest key, to be node's right child,
+		and decrement number of keys
+	*/
+	oldNode.setInternalNodeRightChild(oldNode.getInternalNodeChild(oldNode.getInternalNodeNumKeys() - 1))
+	oldNode.setInternalNodeNumKeys(oldNode.getInternalNodeNumKeys() - 1)
+
+	/*
+		Determine which of the two nodes after the split should contain the child to be inserted,
+		and insert the child
+	*/
+	maxAfterSplit := table.pager.getNodeMaxKey(oldNode)
+
+	var destinationPageNum uint32
+	if childMax < maxAfterSplit {
+		destinationPageNum = oldPageNum
+	} else {
+		destinationPageNum = newPageNum
+	}
+
+	table.insertInternalNode(destinationPageNum, childPageNum)
+	child.setParent(destinationPageNum)
+
+	parent.updateInternalNodeKey(oldMax, table.pager.getNodeMaxKey(oldNode))
+
+	if !splittingRoot {
+		table.insertInternalNode(oldNode.getParent(), newPageNum)
+		newNode.setParent(oldNode.getParent())
 	}
 }
 
@@ -636,7 +772,7 @@ func (cursor *Cursor) splitAndInsertLeafNode(key uint32, value *Row) {
 		Update parent or create a new parent.
 	*/
 	oldNode := LeafNode{cursor.table.pager.getPage(cursor.pageNum)}
-	oldMax := oldNode.getNodeMaxKey()
+	oldMax := cursor.table.pager.getNodeMaxKey(oldNode)
 	newPageNum := cursor.table.pager.getUnusedPageNum()
 	newNode := LeafNode{cursor.table.pager.getPage(newPageNum)}
 	newNode.initialize()
@@ -728,9 +864,21 @@ func (node LeafNode) internalNodeChild(childNum uint32) unsafe.Pointer {
 		os.Exit(1)
 		return nil
 	} else if childNum == numKeys {
-		return node.internalNodeRightChild()
+		rightChildNode := node.internalNodeRightChild()
+		rightChild := node.getInternalNodeRightChild()
+		if rightChild == INVALID_PAGE_NUM {
+			fmt.Println("Tried to access right child of node, but was invalid page")
+			os.Exit(1)
+		}
+		return rightChildNode
 	} else {
-		return node.internalNodeCell(childNum)
+		childNode := node.internalNodeCell(childNum)
+		child := node.getInternalNodeCell(childNum)
+		if child == INVALID_PAGE_NUM {
+			fmt.Printf("Tried to access child %d of node, but was invalid page\n", childNum)
+			os.Exit(1)
+		}
+		return childNode
 	}
 }
 
@@ -757,6 +905,12 @@ func (node LeafNode) initializeInternalNode() {
 	node.setNodeType(NODE_INTERNAL)
 	node.setNodeRoot(false)
 	node.setInternalNodeNumKeys(0)
+	/*
+		Necessary because the root page number is 0; by not initializing an internal
+		node's right child to an invalid page number when initializing the node, we may
+		end up with 0 as the node's right child, which makes the node a parent of the root
+	*/
+	node.setInternalNodeRightChild(INVALID_PAGE_NUM)
 }
 
 func (node LeafNode) updateInternalNodeKey(oldKey, newKey uint32) {
@@ -855,6 +1009,10 @@ func (node LeafNode) getInternalNodeRightChild() uint32 {
 
 func (node LeafNode) setInternalNodeRightChild(val uint32) {
 	byteOrder.PutUint32(((*[INTERNAL_NODE_RIGHT_CHILD_SIZE]byte)(node.internalNodeRightChild()))[:], val)
+}
+
+func (node LeafNode) getInternalNodeCell(childNum uint32) uint32 {
+	return byteOrder.Uint32(((*[INTERNAL_NODE_CELL_SIZE]byte)(node.internalNodeCell(childNum)))[:])
 }
 
 func (node LeafNode) getInternalNodeChild(childNum uint32) uint32 {
